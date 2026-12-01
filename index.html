@@ -43,7 +43,11 @@
   <script>
     'use strict';
 
-    // === ПРОВЕРЬТЕ: имя воркера должно совпадать с вашим (в Cloudflare) ===
+    // ============================================================
+    // === ЕДИНСТВЕННОЕ МЕСТО ДЛЯ ПРОВЕРКИ ===
+    // Впишите имя вашего воркера из Cloudflare (замените ВАШ-ВОРКЕР).
+    // Ключ уже ваш — chek-2026-k7qm4xzp. Ничего больше менять не нужно.
+    // ============================================================
     const PROXY_URL = 'https://chek-proxy.proskurelena.workers.dev/?key=chek-2026-k7qm4xzp';
 
     const statusEl = document.getElementById('status');
@@ -82,7 +86,7 @@
 
     /**
      * Режим 2: фото штатной камерой.
-     * Сначала ищем на фото QR (это точный путь через ФНС),
+     * Сначала ищем на фото QR (точный путь через ФНС);
      * если QR не найден или ФНС недоступна — распознаём текст с фото.
      */
     async function onPhotoChosen(event) {
@@ -95,10 +99,10 @@
       try {
         const photoScanner = new Html5Qrcode('reader');
         qrText = await photoScanner.scanFile(file, false);
-      } catch (e) { /* QR на фото не нашёлся — это штатная ситуация */ }
+      } catch (e) { /* QR не найден — штатная ситуация */ }
 
       if (qrText) {
-        handleQr(qrText, file); // QR есть — идём через ФНС, фото пригодится как запасной путь
+        handleQr(qrText, file);
       } else {
         setStatus('QR на фото не найден — распознаю позиции с фото…');
         ocrFallback(file, 'QR не найден');
@@ -121,9 +125,7 @@
 
     // ===================== ОСНОВНОЙ ПОТОК =====================
 
-    /**
-     * Переводит код ошибки ФНС в понятное сообщение.
-     */
+    /** Переводит код ошибки ФНС в понятное сообщение. */
     function fnsMessage(code) {
       if (code === 0) return 'Нет связи с сервером ФНС (таймаут).';
       if (code === 404) return 'ФНС не нашла такой чек (он ещё не загрузился или старше ~3 лет).';
@@ -141,12 +143,12 @@
     /**
      * Обрабатывает QR и запрашивает чек у ФНС.
      * @param {string} rawText — текст из QR
-     * @param {File|null} photoFile — фото чека (если есть, используем как запасной путь)
+     * @param {File|null} photoFile — фото чека (запасной путь, если ФНС недоступна)
      */
     async function handleQr(rawText, photoFile) {
       let text = String(rawText).trim();
       if (!/^https?:\/\//i.test(text)) {
-        text = 'https://check.nalog.ru/?' + text; // QR без адреса сайта
+        text = 'https://check.nalog.ru/?' + text; // некоторые кассы печатают QR без адреса
       }
 
       let url;
@@ -254,7 +256,10 @@
         const { data } = await worker.recognize(file);
 
         const items = parseReceiptText(data.text);
-        if (items.length === 0) throw new Error('позиции не найдены');
+        if (items.length === 0) {
+          throw new Error('позиции не найдены (прочитано строк: ' +
+            data.text.split('\n').filter(l => l.trim()).length + ')');
+        }
 
         // Пытаемся вытащить дату из текста чека (30.11.26 -> 2026-11-30)
         let dateTime = null;
@@ -272,58 +277,66 @@
         );
       } catch (e) {
         setStatus('Распознать чек с фото не получилось: ' + e.message + '\n' +
-          'Сделайте фото заново: телефон строго над чеком, яркий свет, дождитесь чёткого фокуса, QR/строки крупно.');
+          'Сделайте фото заново: телефон строго над чеком, яркий свет, дождитесь чёткого фокуса, строки крупно.');
       }
     }
 
     /**
-     * Разбирает текст, полученный OCR, на позиции чека.
-     * Работает по типовым кассовым строкам вида:
-     *   «Крем для рук активатор молодости Grass MyMuse 80мл.  130.00*1  =130.00»
-     * или когда касса печатает название отдельной строкой, а ниже «130.00*1».
+     * Разбирает текст OCR на позиции чека.
+     * Учитывает капризы распознавания: звёздочка как ®/°/«/%, пробелы
+     * внутри чисел («130. 00»), пустые строки между названием и ценой.
+     * Количество, если прочитано с ошибкой, исправляется по «=СУММА» в строке.
      */
     function parseReceiptText(text) {
       // Служебные строки, которые не являются товарами
-      const JUNK = /итог|сумма|ндс|кассир|онлайн|кассовый чек|место расч|фн\s|фд|фп|инн|ккт|^рн|^зн|адрес|приход|расход|оплат|сдача|внесен|покупк|спасибо|клиент/i;
+      const JUNK = /итог|сумма|ндс|кассир|онлайн|кассовый чек|место расч|фн\s|фд|фп|инн|ккт|адрес|приход|расход|оплат|сдача|внесен|покупк|спасибо|клиент/i;
+      // «цена * количество»: звёздочка на чеках часто читается как ® ° « % и т.п.
+      const PRICEQTY = /(\d{1,6}[.,]\d{1,2})\s*[*x×®@#°«»"'%]\s*(\d{1,4}(?:[.,]\d{1,3})?)/g;
+      const SUM_AFTER = /[=]?\s*(\d{1,7}[.,]\d{2})/;
       const items = [];
-      let pendingName = null; // последняя похожая на название строка
+      let pendingName = null;
 
       for (const raw of text.split('\n')) {
         const line = raw.replace(/\s+/g, ' ').trim();
-        if (line.length < 3) { pendingName = null; continue; }
-
-        // Стратегия А: «Название 130.00*1» или «Название 130.00*1 =130.00»
-        let m = line.match(/^(.*?)\s(\d+(?:[.,]\d{1,2}))\s*[*x×]\s*(\d+(?:[.,]\d{1,2})?)(?:\s*=*\s*\d+(?:[.,]\d{1,2})?)?$/i);
-        if (m && /[A-Za-zА-Яа-я]/.test(m[1]) && !JUNK.test(m[1])) {
-          items.push(makeItem(m[1], m[2], m[3]));
-          pendingName = null;
-          continue;
-        }
-
-        // Стратегия Б: отдельная строка «130.00*1» — название берём из предыдущей
-        m = line.match(/^(\d+(?:[.,]\d{1,2}))\s*[*x×]\s*(\d+(?:[.,]\d{1,2})?)$/);
-        if (m && pendingName && !JUNK.test(line)) {
-          items.push(makeItem(pendingName, m[1], m[2]));
-          pendingName = null;
-          continue;
-        }
-
-        // Строки только из суммы («=130.00», «130.00») пропускаем
-        if (/^=?\s*\d+(?:[.,]\d{1,2})$/.test(line)) { continue; }
+        // ВАЖНО: пустые строки НЕ сбрасывают запомненное название
+        if (line.length < 3) continue;
         if (JUNK.test(line)) { pendingName = null; continue; }
 
-        // Всё остальное с буквами — кандидат в название товара
-        if (/[A-Za-zА-Яа-я]/.test(line)) pendingName = line;
+        // убираем пробелы внутри чисел: «130. 00» -> «130.00»
+        const ln = line.replace(/(\d)\s+([.,])/g, '$1$2').replace(/([.,])\s+(\d)/g, '$1$2');
+
+        const ms = [...ln.matchAll(PRICEQTY)];
+        for (const m of ms) {
+          const price = toKop(m[1]);
+          let qty = parseNum(m[2]);
+          // если в строке дальше есть «=СУММА» и количество не сходится — исправляем по сумме
+          const sm = SUM_AFTER.exec(ln.slice(m.index + m[0].length));
+          if (sm) {
+            const sumKop = toKop(sm[1]);
+            if (Math.abs(price * qty - sumKop) > 2) qty = Math.round(sumKop / price * 1000) / 1000;
+          }
+          const namePart = ln.slice(0, m.index).trim();
+          const name = (hasLetters(namePart) && namePart.length >= 3) ? namePart : pendingName;
+          if (!name) continue;
+          items.push({ name: name.trim(), price, quantity: qty, sum: Math.round(price * qty) });
+          pendingName = null;
+        }
+        if (ms.length === 0) {
+          if (/^=?\s*\d+[.,]\d{1,2}$/.test(ln)) continue; // строка только из суммы
+          if (hasLetters(ln)) pendingName = ln;            // кандидат в название
+        }
       }
       return items;
     }
 
-    /** Собирает объект позиции: цена в копейках, количество — числом. */
-    function makeItem(name, priceStr, qtyStr) {
-      const price = Math.round(parseFloat(String(priceStr).replace(/\s/g, '').replace(',', '.')) * 100);
-      const quantity = parseFloat(String(qtyStr).replace(',', '.'));
-      return { name: name.trim(), price, quantity, sum: Math.round(price * quantity) };
-    }
+    /** Есть ли в строке буквы. */
+    function hasLetters(s) { return /[A-Za-zА-Яа-я]/.test(s); }
+
+    /** Строка-число в float (запятая -> точка). */
+    function parseNum(s) { return parseFloat(String(s).replace(/\s/g, '').replace(',', '.')); }
+
+    /** Строка-число в копейки. */
+    function toKop(s) { return Math.round(parseNum(s) * 100); }
 
     // ===================== ОТОБРАЖЕНИЕ И СОХРАНЕНИЕ =====================
 
@@ -342,7 +355,7 @@
         ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     }
 
-    /** Формирует CSV для Excel. */
+    /** Формирует CSV для Excel: разделитель «;», BOM для кириллицы. */
     function buildCsv(receipt) {
       const rub = k => (k / 100).toFixed(2);
       const q = v => '"' + String(v).replace(/"/g, '""') + '"';
