@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <!-- Обязательно для корректного отображения на телефоне -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Парсер чеков</title>
+  <!-- Декодер QR-кодов. Лучше скачать файл в репозиторий и подключить локально -->
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+  <style>
+    body { font-family: sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
+    h1 { font-size: 1.2rem; }
+    video { width: 100%; border-radius: 8px; background: #000; }
+    button { padding: 12px 20px; font-size: 1rem; border: 0; border-radius: 8px; cursor: pointer; }
+    #startBtn { background: #2f81f7; color: #fff; }
+    #actions { display: none; gap: 8px; margin-top: 12px; }
+    #csvBtn { background: #2ea043; color: #fff; }
+    #againBtn { background: #444; color: #fff; }
+    #status { margin-top: 12px; white-space: pre-wrap; font-size: .9rem; color: #9aa; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: .85rem; }
+    td, th { border-bottom: 1px solid #333; padding: 4px; text-align: left; }
+  </style>
+</head>
+<body>
+  <h1>📷 Парсер чеков</h1>
+  <video id="video" playsinline muted></video>
+  <canvas id="canvas" hidden></canvas>
+  <p><button id="startBtn">Навести камеру на QR чека</button></p>
+
+  <div id="actions">
+    <button id="csvBtn">⬇️ Скачать CSV</button>
+    <button id="againBtn">Ещё чек</button>
+  </div>
+
+  <div id="status"></div>
+  <div id="receipt"></div>
+
+  <script>
+    'use strict';
+
+    /** Адрес вашего прокси (Cloudflare Worker / Yandex Cloud Function). */
+    const PROXY_URL = 'https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/';
+
+    /** Элементы интерфейса */
+    const video   = document.getElementById('video');
+    const canvas  = document.getElementById('canvas');
+    const statusEl = document.getElementById('status');
+    const actionsEl = document.getElementById('actions');
+    const receiptEl = document.getElementById('receipt');
+
+    /** Текущие данные чека (для повторного скачивания) */
+    let currentReceipt = null;
+    let mediaStream = null;
+
+    /**
+     * Запускает камеру и цикл сканирования QR.
+     * facingMode 'environment' — задняя камера.
+     */
+    async function startCamera() {
+      setStatus('Запрашиваю доступ к камере…');
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' }
+        });
+      } catch {
+        return setStatus('Нет доступа к камере. Разрешите доступ в настройках браузера.');
+      }
+      video.srcObject = mediaStream;
+      await video.play();
+      setStatus('Наведите камеру на QR-код на чеке…');
+      scanFrame();
+    }
+
+    /**
+     * Кадр сканирования: копирует кадр видео на canvas и ищет QR через jsQR.
+     * Рекурсия через requestAnimationFrame для плавной работы.
+     */
+    function scanFrame() {
+      if (!mediaStream) return; // камера остановлена
+
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(video, 0, 0);
+
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(img.data, img.width, img.height, {
+          inversionAttempts: 'dontInvert'
+        });
+
+        if (code && code.data.startsWith('http')) {
+          stopCamera();
+          return handleQr(code.data);
+        }
+      }
+      requestAnimationFrame(scanFrame);
+    }
+
+    /** Останавливает камеру и освобождает ресурсы. */
+    function stopCamera() {
+      if (mediaStream) {
+        mediaStream.getTracks().forEach(t => t.stop());
+        mediaStream = null;
+      }
+      video.srcObject = null;
+    }
+
+    /**
+     * Обрабатывает содержимое QR-кода.
+     * @param {string} text — текст из QR (URL вида check.nalog.ru?...)
+     */
+    async function handleQr(text) {
+      let url;
+      try { url = new URL(text); } catch {
+        return setStatus('QR не содержит ссылку: ' + text);
+      }
+      if (!/(^|\.)nalog\.ru$/.test(url.hostname)) {
+        return setStatus('Не чек ФНС: ' + url.hostname);
+      }
+
+      const p = url.searchParams;
+      const params = {
+        t:  p.get('t'),   // дата и время чека (ISO)
+        s:  p.get('s'),   // сумма в копейках
+        fn: p.get('fn'),  // номер фискального накопителя
+        i:  p.get('i'),   // номер фискального документа
+        fp: p.get('fp'),  // фискальный признак
+      };
+      if (Object.values(params).some(v => !v)) {
+        return setStatus('В QR не хватает параметров чека');
+      }
+
+      setStatus('QR распознан. Запрашиваю чек…');
+      try {
+        currentReceipt = await fetchReceipt(params);
+        renderReceipt(currentReceipt);
+        actionsEl.style.display = 'flex';
+        setStatus('Чек получен: ' + currentReceipt.items.length + ' позиций.');
+        saveToHistory(currentReceipt);
+      } catch (e) {
+        setStatus('Ошибка получения чека: ' + e.message + '\nЧек появляется в ФНС с задержкой ~ минуты.');
+      }
+    }
+
+    /**
+     * Двухступенчатый запрос к API ФНС через прокси.
+     * Шаг 1: регистрация тикета. Шаг 2: получение JSON чека по id тикета.
+     * @returns {Promise<{items: Array, raw: object}>}
+     */
+    async function fetchReceipt({ t, s, fn, i, fp }) {
+      // Шаг 1: по параметрам из QR получаем id тикета (приходит в data.html)
+      const regUrl = `https://check.nalog.ru/?t=${t}&s=${s}&fn=${fn}&i=${i}&fp=${fp}&n=1`;
+      const regResp = await fetch(PROXY_URL + '?url=' + encodeURIComponent(regUrl));
+      const reg = await regResp.json();
+      if (reg.code !== 1) throw new Error('ФНС не подтвердил чек (код ' + reg.code + ')');
+
+      // Шаг 2: по id тикета забираем полный JSON чека
+      const ticketUrl =
+        `https://check.nalog.ru/v1/inns/*/kkts/*/fss/${fn}` +
+        `/tickets/${i}?fiscalSign=${fp}&date=${encodeURIComponent(t)}&sum=${s}`;
+      const ticketResp = await fetch(PROXY_URL + '?url=' + encodeURIComponent(ticketUrl));
+      const doc = await ticketResp.json();
+      if (!doc.receipt || !doc.receipt.items) throw new Error('Пустой ответ ФНС');
+
+      return { items: doc.receipt.items, raw: doc.receipt };
+    }
+
+    /**
+     * Рендерит позиции чека в таблицу.
+     * Цены в API приходят в копейках — делим на 100.
+     */
+    function renderReceipt(receipt) {
+      const rub = k => (k / 100).toFixed(2).replace('.', ',');
+      receiptEl.innerHTML =
+        '<table><tr><th>Товар</th><th>Кол-во</th><th>Цена</th><th>Сумма</th></tr>' +
+        receipt.items.map(it =>
+          `<tr><td>${escapeHtml(it.name)}</td><td>${it.quantity}</td>` +
+          `<td>${rub(it.price)}</td><td>${rub(it.sum)}</td></tr>`
+        ).join('') + '</table>';
+    }
+
+    /** Простое экранирование HTML для безопасного вывода названий товаров. */
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"]/g, c =>
+        ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    }
+
+    /**
+     * Формирует CSV в формате Excel: разделитель «;», BOM для корректной
+     * кириллицы, кавычки вокруг полей.
+     */
+    function buildCsv(receipt) {
+      const rub = k => (k / 100).toFixed(2);
+      const q = v => '"' + String(v).replace(/"/g, '""') + '"';
+      const lines = ['sep=;', q('Название') + ';' + q('Количество') + ';' + q('Цена') + ';' + q('Сумма')];
+      for (const it of receipt.items) {
+        lines.push([q(it.name), it.quantity, rub(it.price), rub(it.sum)].join(';'));
+      }
+      return '﻿' + lines.join('\r\n');
+    }
+
+    /** Скачивает CSV файлом на телефон, либо делится через нативное меню. */
+    async function downloadCsv() {
+      if (!currentReceipt) return;
+      const csv = buildCsv(currentReceipt);
+      const date = (currentReceipt.dateTime || new Date().toISOString()).slice(0, 10);
+      const filename = `chek_${date}.csv`;
+
+      const file = new File([csv], filename, { type: 'text/csv;charset=utf-8' });
+
+      // Web Share API: на телефоне откроется системное меню «Поделиться»
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: filename }); return; }
+        catch (e) { if (e.name === 'AbortError') return; /* пользователь отменил */ }
+      }
+
+      // Fallback: обычное скачивание в «Загрузки»
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file);
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    /** Сохраняет чек в историю (localStorage), чтобы не потерять. */
+    function saveToHistory(receipt) {
+      const key = 'receipts';
+      const hist = JSON.parse(localStorage.getItem(key) || '[]');
+      hist.push({ date: new Date().toISOString(), items: receipt.items });
+      localStorage.setItem(key, JSON.stringify(hist.slice(-100))); // храним последние 100
+    }
+
+    /** Вывод статуса на экран. */
+    function setStatus(msg) { statusEl.textContent = msg; }
+
+    // --- Привязка событий ---
+    document.getElementById('startBtn').onclick = startCamera;
+    document.getElementById('csvBtn').onclick = downloadCsv;
+    document.getElementById('againBtn').onclick = () => {
+      receiptEl.innerHTML = ''; actionsEl.style.display = 'none';
+      setStatus(''); startCamera();
+    };
+  </script>
+</body>
+</html>
