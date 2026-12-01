@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Парсер чеков</title>
-<script src="html5-qrcode.min.js?v=9"></script>
-<script src="tesseract.min.js?v=9"></script>
+<script src="html5-qrcode.min.js?v=10"></script>
+<script src="tesseract.min.js?v=10"></script>
 <style>
   body { font-family: sans-serif; max-width: 640px; margin: 0 auto; padding: 16px; }
   button { font-size: 1.05em; padding: 12px 16px; margin: 6px 4px; width: 100%; }
@@ -60,8 +60,7 @@ function escapeHtml(s) {
 
 // "130.00" -> 13000 (копейки)
 function toKop(s) {
-  const n = parseNum(s);
-  return Math.round(n * 100);
+  return Math.round(parseNum(s) * 100);
 }
 
 // "130.00", "130,00" -> 130 (рубли, число)
@@ -72,6 +71,14 @@ function parseNum(s) {
 // Есть ли в строке хотя бы 2 русские или латинские буквы (фильтр мусора)
 function hasLetters(s) {
   return (s.match(/[А-Яа-яЁёA-Za-z]{2,}/g) || []).length > 0;
+}
+
+// Доля настоящих букв в названии: защита от зеркального/мусорного текста,
+// где половина символов — цифры и значки
+function letterRatio(s) {
+  if (!s) return 0;
+  const letters = (s.match(/[А-Яа-яЁёA-Za-z ]/g) || []).length;
+  return letters / s.length;
 }
 
 // Человекочитаемое сообщение по коду ошибки ФНС
@@ -133,7 +140,7 @@ async function fetchReceipt(p) {
     '&date=' + encodeURIComponent(dateIso) + '&sum=' + sumKop;
   const step2 = await askWorker(url2);
   if (!step2 || !step2.receipt) {
-    throw Object.assign(new Error(''), { fnsCode: (step2 && step2.fnsCode) || 0 });
+    throw Object.assign(new Error(''), { fnsCode: (step2 && step2.fnsError) || 0 });
   }
   return step2.receipt;
 }
@@ -261,8 +268,6 @@ async function getOcrWorker() {
         }
       }
     });
-    // Режим «одна колонка текста»: иначе OCR ищет буквы по всему фону фото
-    await ocrWorker.setParameters({ tessedit_pageseg_mode: '4' });
   }
   return ocrWorker;
 }
@@ -305,7 +310,15 @@ function preprocess(img) {
   return c;
 }
 
-// Распознать чек: пробуем разные повороты и зеркало, берём первый удачный
+// Проверка качества позиции: отсекает мусор вроде "0.00 x 8" и
+// зеркальный текст, где половина символов — значки и цифры
+function isGoodItem(it) {
+  return it.price > 0 && it.sum > 0 &&
+    it.name.length >= 4 && letterRatio(it.name) >= 0.5;
+}
+
+// Распознать чек: пробуем разные повороты и зеркало, берём первый удачный.
+// Вариант считается удачным только если в нём есть хотя бы одна "хорошая" позиция.
 async function recognizeReceipt(file) {
   const worker = await getOcrWorker();
   const img = await loadImageFixed(file);
@@ -326,8 +339,9 @@ async function recognizeReceipt(file) {
     const { data } = await worker.recognize(frame);
     lastText = data.text || '';
     const parsed = parseReceiptText(lastText);
-    if (parsed.items.length > 0) {
-      return parsed;
+    const good = parsed.items.filter(isGoodItem);
+    if (good.length > 0) {
+      return { items: good, date: parsed.date, text: lastText };
     }
   }
   return { items: [], text: lastText };
@@ -374,6 +388,11 @@ function parseReceiptText(text) {
       const rest = line.slice(m.index + m[0].length);
       const sm = SUM_AFTER.exec(rest);
       const sum = sm ? parseNum(sm[1]) : price * qty;
+      // Позиции с нулевой ценой/суммой — почти всегда мусор OCR
+      if (price <= 0 || sum <= 0) {
+        pendingName = null;
+        continue;
+      }
       // OCR часто путает количество (41 -> 1); исправляем через итог
       const calcQty = Math.round((sum / price) * 1000) / 1000;
       if (Math.abs(qty - calcQty) > 0.01 && calcQty > 0 && calcQty < 1000) {
@@ -390,7 +409,9 @@ function parseReceiptText(text) {
     const solo = /^[=+\-]?\s*(\d{1,7}[.,]\d{2})\s*$/.exec(line);
     if (solo && pendingName && hasLetters(pendingName)) {
       const sum = parseNum(solo[1]);
-      items.push({ name: pendingName, price: sum, quantity: 1, sum });
+      if (sum > 0) {
+        items.push({ name: pendingName, price: sum, quantity: 1, sum });
+      }
       pendingName = null;
       continue;
     }
