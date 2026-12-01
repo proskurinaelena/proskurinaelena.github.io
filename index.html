@@ -78,6 +78,13 @@
       await video.play();
       setStatus('Наведите камеру на QR-код на чеке…');
       scanFrame();
+            // Индикатор: каждую секунду показываем, что сканирование идёт
+      let sec = 0;
+      const heartbeat = setInterval(() => {
+        if (!mediaStream) { clearInterval(heartbeat); return; }
+        sec++;
+        setStatus('Сканирую… ' + sec + ' сек.');
+      }, 1000);
     }
 
     /**
