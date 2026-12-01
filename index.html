@@ -4,8 +4,44 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Парсер чеков</title>
-<script src="html5-qrcode.min.js?v=10"></script>
-<script src="tesseract.min.js?v=10"></script>
+<script src="html5-qrcode.min.js?v=11"></script>
+<script src="tesseract.min.js?v=11"></script>
+<style>
+  body { font-family: sans-serif; max-width: 640px; margin: 0 auto; padding: 16px; }
+  button { font-size: 1.05em; padding: 12px 16px; margin: 6px 4px; width: 100%; }
+  #status { margin: 12px 0; padding: 10px; background: #f2f2f2; border-radius: 8px; white-space: pre-wrap; }
+  #status.error { background: #fde8e8; color: #a00; }
+  #status.ok { background: #e6f6e6; color: #060; }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+  td, th { border: 1px solid #ccc; padding: 6px 8px; font-size: 0.95em; }
+  #reader { width: 100%; margin-top: 8px; }
+  details { margin-top: 10px; font-size: 0.85em; color: #555; }
+  details pre { white-space: pre-wrap; background: #fafafa; padding: 8px; border-radius: 6px; max-height: 300px; overflow: auto; }
+</style>
+</head>
+<body>
+
+<h2>Парсер чеков</h2>
+
+<button id="startCamera">Навести камеру</button>
+<button id="photoBtn">Сфотографировать чек</button>
+<input type="file" id="photoInput" accept="image/*" capture="environment" style="display:none">
+<div id="reader"></div>
+<div id="status">Готово. Отсканируйте QR или сфотографируйте чек.</div>
+<div id="result"></div>
+
+<script>
+// ============================================================================
+// НАСТРОЙКА: замените ВАШ-ВОРКЕР на имя вашего воркера из Cloudflare
+// ============================================================================
+const PROXY_URL = '<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Парсер чеков</title>
+<script src="html5-qrcode.min.js?v=11"></script>
+<script src="tesseract.min.js?v=11"></script>
 <style>
   body { font-family: sans-serif; max-width: 640px; margin: 0 auto; padding: 16px; }
   button { font-size: 1.05em; padding: 12px 16px; margin: 6px 4px; width: 100%; }
@@ -56,11 +92,6 @@ function setStatus(msg, kind) {
 // Защита от вставки HTML в отладочный блок
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-// "130.00" -> 13000 (копейки)
-function toKop(s) {
-  return Math.round(parseNum(s) * 100);
 }
 
 // "130.00", "130,00" -> 130 (рубли, число)
@@ -347,6 +378,22 @@ async function recognizeReceipt(file) {
   return { items: [], text: lastText };
 }
 
+// Добавить позицию в список, подправив типовые огрехи OCR:
+// - количество по итоговой сумме (41 -> 1)
+// - сумму к цене, если кол-во 1 и расхождение копеечное (130.06 -> 130.00)
+function pushItem(items, name, price, qty, sum) {
+  if (price <= 0 || sum <= 0) return;
+  let q = qty;
+  const calcQty = Math.round((sum / price) * 1000) / 1000;
+  if (Math.abs(q - calcQty) > 0.01 && calcQty > 0 && calcQty < 1000) {
+    q = calcQty;
+  }
+  if (Math.abs(q - 1) < 0.001 && Math.abs(sum - price) <= 0.1) {
+    sum = price;
+  }
+  items.push({ name, price, quantity: q, sum });
+}
+
 // Распарсить текст OCR в список позиций чека
 function parseReceiptText(text) {
   // Частые опечатки OCR, которые ломают числа: "130. 00" -> "130.00"
@@ -356,10 +403,15 @@ function parseReceiptText(text) {
 
   const lines = clean.split('\n');
   const items = [];
-  const JUNK = /итог|сумма|ндс|кассир|онлайн|кассовый чек|место расч|фн\s|фд|фп|инн|ккт|адрес|приход|расход|оплат|сдача|внесен|покупк|спасибо|клиент/i;
+  // Служебные строки чека, которые не должны попадать в названия
+  const JUNK = /итог|сумма|ндс|кассир|онлайн|кассовый чек|место расч|фн\s|фд|фп|инн|ккт|адрес|приход|расход|оплат|сдача|внесен|покупк|спасибо|клиент|цена|скидк|стоимост|весы|кол-во|колич|скидка|руб\./i;
   // Цена × количество: звезда часто читается как ® ° « % х и т.п.
   const PRICEQTY = /(\d{1,6}[.,]\d{1,2})\s*[*x×хХ®@#°«»"'%\-–—]\s*(\d{1,4}(?:[.,]\d{1,3})?)/g;
   const SUM_AFTER = /[=]?\s*(\d{1,7}[.,]\d{2})/;
+  // Формат "Пятёрочка": цена скидка ценаСоСкидкой весКГ стоимость
+  const PYAT = /(\d{1,7}[.,]\d{2})\s+(\d{1,6}[.,]\d{2})\s+(\d{1,7}[.,]\d{2})\s+(\d{1,6}(?:[.,]\d{1,3})?)\s*(?:[КкKkГгGg]{1,2})?\s+(\d{1,7}[.,]\d{2})/;
+  // Рамка чека и прочая "чертежная" строка
+  const SYMBOLS = /[=+\-_–—«»„"|\\]{6,}/;
 
   let pendingName = null;
   let receiptDate = null;
@@ -374,7 +426,24 @@ function parseReceiptText(text) {
       if (dm) receiptDate = dm[0];
     }
 
+    // Рамочки и строки из значков пропускаем молча (имя не трогаем)
+    if (SYMBOLS.test(line)) continue;
+
     if (JUNK.test(line)) {
+      pendingName = null;
+      continue;
+    }
+
+    // Формат "Пятёрочка": 319.99 0.00 319.99 0.982КГ 314.23
+    let py = PYAT.exec(line);
+    if (py) {
+      const price = parseNum(py[3]);
+      const qty = parseNum(py[4]);
+      const sum = parseNum(py[5]);
+      // Проверка осмысленности: стоимость ≈ цена × вес (допуск 2 руб. на округления)
+      if (Math.abs(price * qty - sum) <= 2.5 && pendingName && hasLetters(pendingName)) {
+        pushItem(items, pendingName, price, qty, sum);
+      }
       pendingName = null;
       continue;
     }
@@ -387,19 +456,9 @@ function parseReceiptText(text) {
       let qty = parseNum(m[2]);
       const rest = line.slice(m.index + m[0].length);
       const sm = SUM_AFTER.exec(rest);
-      const sum = sm ? parseNum(sm[1]) : price * qty;
-      // Позиции с нулевой ценой/суммой — почти всегда мусор OCR
-      if (price <= 0 || sum <= 0) {
-        pendingName = null;
-        continue;
-      }
-      // OCR часто путает количество (41 -> 1); исправляем через итог
-      const calcQty = Math.round((sum / price) * 1000) / 1000;
-      if (Math.abs(qty - calcQty) > 0.01 && calcQty > 0 && calcQty < 1000) {
-        qty = calcQty;
-      }
+      let sum = sm ? parseNum(sm[1]) : price * qty;
       if (pendingName && hasLetters(pendingName)) {
-        items.push({ name: pendingName, price, quantity: qty, sum });
+        pushItem(items, pendingName, price, qty, sum);
       }
       pendingName = null;
       continue;
@@ -408,17 +467,516 @@ function parseReceiptText(text) {
     // Строка вида "= 130.00" — итог по позиции с уже известным именем
     const solo = /^[=+\-]?\s*(\d{1,7}[.,]\d{2})\s*$/.exec(line);
     if (solo && pendingName && hasLetters(pendingName)) {
-      const sum = parseNum(solo[1]);
-      if (sum > 0) {
-        items.push({ name: pendingName, price: sum, quantity: 1, sum });
+      pushItem(items, pendingName, parseNum(solo[1]), 1, parseNum(solo[1]));
+      pendingName = null;
+      continue;
+    }
+
+    // Иначе — это, скорее всего, название позиции.
+    // Длину ограничиваем: реальные названия короткие, длинное — склейка мусора.
+    if (hasLetters(line)) {
+      pendingName = pendingName ? pendingName + ' ' + line : line;
+      if (pendingName.length > 80) {
+        pendingName = line;
+      }
+    }
+  }
+
+  return { items, date: receiptDate, text };
+}
+
+// Распознать фото и показать результат (или отладку, если не вышло)
+async function ocrFallback(file, reason) {
+  setStatus('Распознаю текст с фото…');
+  try {
+    const { items, text, date } = await recognizeReceipt(file);
+    if (items.length > 0) {
+      renderReceipt(items, { date: date || '', fn: '' });
+      setStatus('Чек распознан по фото: позиций — ' + items.length +
+        '\n(ФНС не использовался: ' + reason + ')', 'ok');
+    } else {
+      setStatus('Позиции не найдены ни в одном повороте.\n' +
+        'Проверьте, что на фото — именно чек целиком, а не экран телефона.', 'error');
+      resultEl.innerHTML =
+        '<details><summary>Показать, что прочиталось (' +
+        (text ? text.split('\n').length : 0) + ' строк)</summary><pre>' +
+        escapeHtml((text || '').slice(0, 2500)) + '</pre></details>';
+    }
+  } catch (e) {
+    setStatus('Ошибка распознавания: ' + (e.message || e), 'error');
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Отображение, CSV, скачивание, история
+// ----------------------------------------------------------------------------
+
+// Нарисовать таблицу позиций и кнопку скачивания CSV
+function renderReceipt(items, meta) {
+  let html = '<table><tr><th>Название</th><th>Цена</th><th>Кол-во</th><th>Сумма</th></tr>';
+  for (const it of items) {
+    html += '<tr><td>' + escapeHtml(it.name) + '</td><td>' + it.price.toFixed(2) +
+      '</td><td>' + it.quantity + '</td><td>' + it.sum.toFixed(2) + '</td></tr>';
+  }
+  html += '</table>';
+  html += '<button onclick="downloadCsv()">Скачать CSV для Excel</button>';
+  resultEl.innerHTML = html;
+  window._currentItems = items;
+  window._currentMeta = meta || {};
+  saveToHistory(items, meta);
+}
+
+// Собрать CSV с разделителем «;» и кавычками (Excel + кириллица)
+function buildCsv(items) {
+  const q = s => '"' + String(s).replace(/"/g, '""') + '"';
+  const rows = ['sep=;', 'Название;Цена;Количество;Сумма'];
+  for (const it of items) {
+    rows.push([q(it.name), it.price.toFixed(2), it.quantity, it.sum.toFixed(2)].join(';'));
+  }
+  return '﻿' + rows.join('\r\n');
+}
+
+// Скачать CSV файл (через Web Share API, если доступен, иначе — обычная ссылка)
+function downloadCsv() {
+  const items = window._currentItems || [];
+  const meta = window._currentMeta || {};
+  const csv = buildCsv(items);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const fn = (meta.fn || 'chek') + '.csv';
+  if (navigator.canShare) {
+    const file = new File([blob], fn, { type: 'text/csv' });
+    if (navigator.canShare({ files: [file] })) {
+      navigator.share({ files: [file], title: 'Чек' }).catch(() => {});
+      return;
+    }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = fn;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+// Сохранить чек в историю (localStorage, последние 100)
+function saveToHistory(items, meta) {
+  try {
+    const hist = JSON.parse(localStorage.getItem('receipts') || '[]');
+    hist.unshift({ date: new Date().toISOString(), meta: meta || {}, items });
+    localStorage.setItem('receipts', JSON.stringify(hist.slice(0, 100)));
+  } catch (e) { /* история не критична */ }
+}
+</script>
+
+</body>
+</html>/?key=chek-2026-k7qm4xzp';
+
+const statusEl = document.getElementById('status');
+const resultEl = document.getElementById('result');
+const readerEl = document.getElementById('reader');
+
+let scanner = null;
+let ocrWorker = null; // кэш OCR-воркера, чтобы не пересоздавать
+
+// ----------------------------------------------------------------------------
+// Вспомогательные функции
+// ----------------------------------------------------------------------------
+
+// Показать статусное сообщение. kind: '' (обычное), 'error', 'ok'
+function setStatus(msg, kind) {
+  statusEl.textContent = msg;
+  statusEl.className = kind || '';
+}
+
+// Защита от вставки HTML в отладочный блок
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// "130.00", "130,00" -> 130 (рубли, число)
+function parseNum(s) {
+  return parseFloat(String(s).replace(/\s/g, '').replace(',', '.')) || 0;
+}
+
+// Есть ли в строке хотя бы 2 русские или латинские буквы (фильтр мусора)
+function hasLetters(s) {
+  return (s.match(/[А-Яа-яЁёA-Za-z]{2,}/g) || []).length > 0;
+}
+
+// Доля настоящих букв в названии: защита от зеркального/мусорного текста,
+// где половина символов — цифры и значки
+function letterRatio(s) {
+  if (!s) return 0;
+  const letters = (s.match(/[А-Яа-яЁёA-Za-z ]/g) || []).length;
+  return letters / s.length;
+}
+
+// Человекочитаемое сообщение по коду ошибки ФНС
+function fnsMessage(code) {
+  if (code === 0) {
+    return 'Не удалось связаться с сервером ФНС (тайм-аут).\n' +
+           'Проверьте интернет и попробуйте позже.';
+  }
+  if (code === 404) {
+    return 'Чек не найден на check.nalog.ru (404).\n' +
+           'Либо чек ещё не попал в базу ФНС (подождите несколько часов),\n' +
+           'либо QR считался неправильно — попробуйте ещё раз.';
+  }
+  if (code >= 500) {
+    return 'Сервис ФНС сейчас НЕ работает (ошибка ' + code + ').\n' +
+           'Это проблема на стороне налоговой, а не у вас.\n' +
+           'Подождите 1–2 часа и попробуйте снова.';
+  }
+  return 'Сервис ФНС вернул ошибку ' + code + '. Попробуйте позже.';
+}
+
+// ----------------------------------------------------------------------------
+// Запросы к ФНС через воркер-прокси
+// ----------------------------------------------------------------------------
+
+// Сходить по URL ФНС через наш воркер; бросить ошибку с понятным текстом
+async function askWorker(nalogUrl) {
+  const resp = await fetch(PROXY_URL + '&url=' + encodeURIComponent(nalogUrl));
+  if (!resp.ok) {
+    let txt = '';
+    try { txt = await resp.text(); } catch (e) {}
+    throw new Error('Прокси: HTTP ' + resp.status + (txt ? ' — ' + txt : ''));
+  }
+  return resp.json();
+}
+
+// Двухшаговый запрос чека: сначала получаем ticketId, потом сам чек
+// p = {t, s, fn, i, fp}
+async function fetchReceipt(p) {
+  // Шаг 1: открыть чек. Используем исходные t и s из QR
+  const step1 = await askWorker('https://check.nalog.ru/?t=' + p.t +
+    '&s=' + p.s + '&fn=' + p.fn + '&i=' + p.i + '&fp=' + p.fp + '&n=1');
+  if (!step1 || step1.code !== 1 || !step1.data || !step1.data.html) {
+    throw Object.assign(new Error(''), { fnsCode: (step1 && step1.code) || 0 });
+  }
+  const ticketId = step1.data.html;
+
+  // Шаг 2: забрать данные чека. Дату приводим к ISO, сумму — к копейкам
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?$/.exec(p.t);
+  const dateIso = m
+    ? m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + ':' + m[5] + ':' + (m[6] || '00')
+    : p.t;
+  const sumKop = p.s.includes('.') || p.s.includes(',')
+    ? Math.round(parseNum(p.s) * 100)
+    : parseInt(p.s, 10);
+
+  const url2 = 'https://check.nalog.ru/v1/inns/*/kkts/*/fss/' + p.fn +
+    '/tickets/' + p.i + '?fiscalSign=' + p.fp +
+    '&date=' + encodeURIComponent(dateIso) + '&sum=' + sumKop;
+  const step2 = await askWorker(url2);
+  if (!step2 || !step2.receipt) {
+    throw Object.assign(new Error(''), { fnsCode: (step2 && step2.fnsError) || 0 });
+  }
+  return step2.receipt;
+}
+
+// ----------------------------------------------------------------------------
+// Обработка QR-кода
+// ----------------------------------------------------------------------------
+
+// rawText — текст из QR; photoFile — файл фото (если пользователь фотографировал)
+async function handleQr(rawText, photoFile) {
+  setStatus('QR считан:\n' + rawText.slice(0, 120));
+
+  // Некоторые кассы (АТОЛ) печатают QR без адреса сайта — только параметры
+  if (!/^https?:\/\//i.test(rawText)) {
+    rawText = 'https://check.nalog.ru/?' + rawText;
+  }
+  let url;
+  try {
+    url = new URL(rawText);
+  } catch (e) {
+    return failWithFallback(photoFile, 'QR не похож на ссылку чека ФНС.');
+  }
+  if (!/(^|\.)nalog\.ru$/.test(url.hostname)) {
+    return failWithFallback(photoFile, 'QR ведёт не на check.nalog.ru, а на ' + url.hostname);
+  }
+
+  const p = {
+    t:  url.searchParams.get('t'),
+    s:  url.searchParams.get('s'),
+    fn: url.searchParams.get('fn'),
+    i:  url.searchParams.get('i'),
+    fp: url.searchParams.get('fp')
+  };
+  if (!p.fn || !p.i || !p.fp || !p.t) {
+    return failWithFallback(photoFile, 'В QR не хватает параметров чека.');
+  }
+
+  setStatus('Запрашиваю чек у ФНС…');
+  try {
+    const receipt = await fetchReceipt(p);
+    const items = (receipt.items || []).map(it => ({
+      name: it.name,
+      price: (it.price || 0) / 100,
+      quantity: it.quantity || 1,
+      sum: (it.sum || 0) / 100
+    }));
+    renderReceipt(items, { date: p.t, fn: p.fn });
+    setStatus('Чек получен из ФНС: позиций — ' + items.length, 'ok');
+  } catch (e) {
+    const code = e.fnsCode !== undefined ? e.fnsCode : null;
+    const reason = code !== null
+      ? fnsMessage(code)
+      : (e.message || 'Неизвестная ошибка');
+    setStatus(reason, 'error');
+    if (photoFile) ocrFallback(photoFile, reason);
+  }
+}
+
+// Показать ошибку и, если есть фото, попробовать OCR
+function failWithFallback(photoFile, msg) {
+  setStatus(msg, 'error');
+  if (photoFile) ocrFallback(photoFile, msg);
+}
+
+// ----------------------------------------------------------------------------
+// Камера и фото
+// ----------------------------------------------------------------------------
+
+// Кнопка «Навести камеру» — сканирование в реальном времени
+document.getElementById('startCamera').addEventListener('click', async () => {
+  try {
+    setStatus('Запускаю камеру…');
+    if (!scanner) {
+      scanner = new Html5Qrcode('reader');
+    }
+    await scanner.start(
+      { facingMode: 'environment' },
+      { fps: 10, qrbox: { width: 250, height: 250 } },
+      async (text) => {
+        await scanner.stop().catch(() => {});
+        scanner.clear();
+        await handleQr(text, null);
+      }
+    );
+    setStatus('Камера запущена. Наведите на QR-код чека.');
+  } catch (e) {
+    setStatus('Не удалось запустить камеру: ' + (e.message || e) +
+      '\nВоспользуйтесь кнопкой «Сфотографировать чек».', 'error');
+  }
+});
+
+// Кнопка «Сфотографировать чек» — надёжный режим: снимок → QR или OCR
+document.getElementById('photoBtn').addEventListener('click', () => {
+  document.getElementById('photoInput').click();
+});
+
+document.getElementById('photoInput').addEventListener('change', async (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!file) return;
+
+  setStatus('Фото получено. Ищу QR…');
+  try {
+    const decoded = await scanner.scanFile(file, false);
+    await handleQr(decoded, file);
+  } catch (e) {
+    // QR не найден на фото — читаем чек как текст (OCR)
+    setStatus('QR на фото не найден. Перехожу к распознаванию текста…');
+    ocrFallback(file, 'QR не найден на фото');
+  }
+});
+
+// ----------------------------------------------------------------------------
+// OCR: распознавание чека по фото
+// ----------------------------------------------------------------------------
+
+// Создать (или вернуть кэшированный) OCR-воркер с русским языком
+async function getOcrWorker() {
+  if (!ocrWorker) {
+    setStatus('Загружаю модель распознавания текста (первый раз — до минуты)…');
+    ocrWorker = await Tesseract.createWorker('rus', undefined, {
+      logger: m => {
+        if (m.status === 'recognizing text') {
+          setStatus('Читаю текст чека… ' + Math.round(m.progress * 100) + '%');
+        }
+      }
+    });
+  }
+  return ocrWorker;
+}
+
+// Загрузить файл в Image с учётом EXIF-ориентации (иначе фото перевёрнуто)
+function loadImageFixed(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+// Отрисовать изображение на canvas с поворотом rot (0/90/180/270) и зеркалом
+function drawToCanvas(img, rot, mirror) {
+  const swap = rot === 90 || rot === 270;
+  const c = document.createElement('canvas');
+  c.width = swap ? img.height : img.width;
+  c.height = swap ? img.width : img.height;
+  const ctx = c.getContext('2d');
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate(rot * Math.PI / 180);
+  if (mirror) ctx.scale(-1, 1);
+  ctx.drawImage(img, -img.width / 2, -img.height / 2);
+  return c;
+}
+
+// Подготовить кадр для OCR: ч/б, контраст, разумный размер.
+// Цветной фон (ковёр, стол) — главная причина мусора в распознавании.
+function preprocess(img) {
+  const MAX = 1600;
+  const k = Math.min(1.5, MAX / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * k);
+  c.height = Math.round(img.height * k);
+  const ctx = c.getContext('2d');
+  ctx.filter = 'grayscale(1) contrast(1.8) brightness(1.05)';
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+
+// Проверка качества позиции: отсекает мусор вроде "0.00 x 8" и
+// зеркальный текст, где половина символов — значки и цифры
+function isGoodItem(it) {
+  return it.price > 0 && it.sum > 0 &&
+    it.name.length >= 4 && letterRatio(it.name) >= 0.5;
+}
+
+// Распознать чек: пробуем разные повороты и зеркало, берём первый удачный.
+// Вариант считается удачным только если в нём есть хотя бы одна "хорошая" позиция.
+async function recognizeReceipt(file) {
+  const worker = await getOcrWorker();
+  const img = await loadImageFixed(file);
+  const base = preprocess(img);
+  let lastText = '';
+  const variants = [
+    { rot: 0,   mirror: false },
+    { rot: 90,  mirror: false },
+    { rot: 180, mirror: false },
+    { rot: 270, mirror: false },
+    { rot: 0,   mirror: true  },
+    { rot: 90,  mirror: true  },
+    { rot: 180, mirror: true  },
+    { rot: 270, mirror: true  }
+  ];
+  for (const v of variants) {
+    const frame = (v.rot === 0 && !v.mirror) ? base : preprocess(drawToCanvas(img, v.rot, v.mirror));
+    const { data } = await worker.recognize(frame);
+    lastText = data.text || '';
+    const parsed = parseReceiptText(lastText);
+    const good = parsed.items.filter(isGoodItem);
+    if (good.length > 0) {
+      return { items: good, date: parsed.date, text: lastText };
+    }
+  }
+  return { items: [], text: lastText };
+}
+
+// Добавить позицию в список, подправив типовые огрехи OCR:
+// - количество по итоговой сумме (41 -> 1)
+// - сумму к цене, если кол-во 1 и расхождение копеечное (130.06 -> 130.00)
+function pushItem(items, name, price, qty, sum) {
+  if (price <= 0 || sum <= 0) return;
+  let q = qty;
+  const calcQty = Math.round((sum / price) * 1000) / 1000;
+  if (Math.abs(q - calcQty) > 0.01 && calcQty > 0 && calcQty < 1000) {
+    q = calcQty;
+  }
+  if (Math.abs(q - 1) < 0.001 && Math.abs(sum - price) <= 0.1) {
+    sum = price;
+  }
+  items.push({ name, price, quantity: q, sum });
+}
+
+// Распарсить текст OCR в список позиций чека
+function parseReceiptText(text) {
+  // Частые опечатки OCR, которые ломают числа: "130. 00" -> "130.00"
+  let clean = text
+    .replace(/(\d)\s+([.,])/g, '$1$2')
+    .replace(/([.,])\s+(\d)/g, '$1$2');
+
+  const lines = clean.split('\n');
+  const items = [];
+  // Служебные строки чека, которые не должны попадать в названия
+  const JUNK = /итог|сумма|ндс|кассир|онлайн|кассовый чек|место расч|фн\s|фд|фп|инн|ккт|адрес|приход|расход|оплат|сдача|внесен|покупк|спасибо|клиент|цена|скидк|стоимост|весы|кол-во|колич|скидка|руб\./i;
+  // Цена × количество: звезда часто читается как ® ° « % х и т.п.
+  const PRICEQTY = /(\d{1,6}[.,]\d{1,2})\s*[*x×хХ®@#°«»"'%\-–—]\s*(\d{1,4}(?:[.,]\d{1,3})?)/g;
+  const SUM_AFTER = /[=]?\s*(\d{1,7}[.,]\d{2})/;
+  // Формат "Пятёрочка": цена скидка ценаСоСкидкой весКГ стоимость
+  const PYAT = /(\d{1,7}[.,]\d{2})\s+(\d{1,6}[.,]\d{2})\s+(\d{1,7}[.,]\d{2})\s+(\d{1,6}(?:[.,]\d{1,3})?)\s*(?:[КкKkГгGg]{1,2})?\s+(\d{1,7}[.,]\d{2})/;
+  // Рамка чека и прочая "чертежная" строка
+  const SYMBOLS = /[=+\-_–—«»„"|\\]{6,}/;
+
+  let pendingName = null;
+  let receiptDate = null;
+
+  for (let raw of lines) {
+    const line = raw.trim();
+    if (!line) continue; // пустая строка НЕ сбрасывает имя позиции
+
+    // Дата вида 30.11.26 или 30.11.2026
+    if (!receiptDate) {
+      const dm = /(\d{2})[./](\d{2})[./](\d{2,4})/.exec(line);
+      if (dm) receiptDate = dm[0];
+    }
+
+    // Рамочки и строки из значков пропускаем молча (имя не трогаем)
+    if (SYMBOLS.test(line)) continue;
+
+    if (JUNK.test(line)) {
+      pendingName = null;
+      continue;
+    }
+
+    // Формат "Пятёрочка": 319.99 0.00 319.99 0.982КГ 314.23
+    let py = PYAT.exec(line);
+    if (py) {
+      const price = parseNum(py[3]);
+      const qty = parseNum(py[4]);
+      const sum = parseNum(py[5]);
+      // Проверка осмысленности: стоимость ≈ цена × вес (допуск 2 руб. на округления)
+      if (Math.abs(price * qty - sum) <= 2.5 && pendingName && hasLetters(pendingName)) {
+        pushItem(items, pendingName, price, qty, sum);
       }
       pendingName = null;
       continue;
     }
 
-    // Иначе — это, скорее всего, название позиции
+    // Строка вида "130.00*1" или "130,00 x 2"
+    PRICEQTY.lastIndex = 0;
+    let m = PRICEQTY.exec(line);
+    if (m) {
+      const price = parseNum(m[1]);
+      let qty = parseNum(m[2]);
+      const rest = line.slice(m.index + m[0].length);
+      const sm = SUM_AFTER.exec(rest);
+      let sum = sm ? parseNum(sm[1]) : price * qty;
+      if (pendingName && hasLetters(pendingName)) {
+        pushItem(items, pendingName, price, qty, sum);
+      }
+      pendingName = null;
+      continue;
+    }
+
+    // Строка вида "= 130.00" — итог по позиции с уже известным именем
+    const solo = /^[=+\-]?\s*(\d{1,7}[.,]\d{2})\s*$/.exec(line);
+    if (solo && pendingName && hasLetters(pendingName)) {
+      pushItem(items, pendingName, parseNum(solo[1]), 1, parseNum(solo[1]));
+      pendingName = null;
+      continue;
+    }
+
+    // Иначе — это, скорее всего, название позиции.
+    // Длину ограничиваем: реальные названия короткие, длинное — склейка мусора.
     if (hasLetters(line)) {
       pendingName = pendingName ? pendingName + ' ' + line : line;
+      if (pendingName.length > 80) {
+        pendingName = line;
+      }
     }
   }
 
