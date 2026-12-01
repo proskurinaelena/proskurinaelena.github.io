@@ -28,7 +28,6 @@
   <p>
     <button id="startBtn">Сканировать камерой</button>
     <button id="photoBtn">Сфотографировать чек</button>
-    <!-- Невидимое поле выбора фото; capture="environment" на Android сразу открывает камеру -->
     <input type="file" id="photoInput" accept="image/*" capture="environment" hidden>
   </p>
 
@@ -56,15 +55,15 @@
     const receiptEl = document.getElementById('receipt');
     const photoInput = document.getElementById('photoInput');
 
-    let scanner = null;          // сканер для режима "живой камеры"
-    let currentReceipt = null;   // текущие данные чека
+    let scanner = null;
+    let currentReceipt = null;
 
     if (typeof Html5Qrcode === 'undefined') {
       setStatus('ОШИБКА: не загрузился файл html5-qrcode.min.js.');
       throw new Error('Html5Qrcode not loaded');
     }
 
-    /** Режим 1: живое сканирование камерой (как раньше). */
+    /** Режим 1: живое сканирование камерой. */
     async function startCamera() {
       stopScanning();
       setStatus('Запрашиваю доступ к камере…');
@@ -82,27 +81,22 @@
       }
     }
 
-    /**
-     * Режим 2: пользователь делает фото штатной камерой,
-     * а мы распознаём QR уже на готовом чётком кадре.
-     * Это обходит проблему с автофокусом в браузере.
-     */
+    /** Режим 2: фото штатной камерой, распознавание с готового кадра. */
     async function onPhotoChosen(event) {
       const file = event.target.files[0];
-      event.target.value = ''; // сброс, чтобы можно было выбрать фото повторно
+      event.target.value = '';
       if (!file) return;
 
       setStatus('Распознаю QR на фото…');
       try {
         const photoScanner = new Html5Qrcode('reader');
-        const text = await photoScanner.scanFile(file, /* showImage= */ false);
+        const text = await photoScanner.scanFile(file, false);
         handleQr(text);
       } catch (e) {
-        setStatus('QR на фото не распознан.\nСделайте фото заново: телефон строго над чеком, QR крупно, дождитесь чёткого фокуса и снимайте.');
+        setStatus('QR на фото не распознан.\nСделайте фото заново: телефон строго над чеком, QR крупно, дождитесь чёткого фокуса.');
       }
     }
 
-    /** Останавливает живую камеру, если она включена. */
     async function stopScanning() {
       if (scanner) {
         try { await scanner.stop(); } catch (e) { /* уже остановлена */ }
@@ -111,17 +105,27 @@
       }
     }
 
-    /** Вызывается, когда QR прочитан (в любом из двух режимов). */
     async function onScanSuccess(decodedText) {
       await stopScanning();
       handleQr(decodedText);
     }
 
-    /** Обрабатывает содержимое QR-кода и запрашивает чек. */
-    async function handleQr(text) {
+    /**
+     * Обрабатывает содержимое QR-кода и запрашивает чек.
+     * ВАЖНО: некоторые кассы (например, АТОЛ) печатают QR без адреса сайта —
+     * просто «t=...&s=...». Тогда подставляем адрес налоговой сами.
+     */
+    async function handleQr(rawText) {
+      let text = String(rawText).trim();
+
+      // Если в QR нет адреса (начинается с t=), добавляем адрес налоговой
+      if (!/^https?:\/\//i.test(text)) {
+        text = 'https://check.nalog.ru/?' + text;
+      }
+
       let url;
       try { url = new URL(text); } catch {
-        return setStatus('QR не содержит ссылку: ' + text);
+        return setStatus('QR не содержит ссылку: ' + rawText);
       }
       if (!/(^|\.)nalog\.ru$/.test(url.hostname)) {
         return setStatus('Это не QR-код чека ФНС: ' + url.hostname);
@@ -145,16 +149,33 @@
       }
     }
 
-    /** Двухступенчатый запрос к API ФНС через прокси-воркер. */
+    /**
+     * Двухступенчатый запрос к API ФНС через прокси-воркер.
+     * Приводит форматы к требованиям API: дата YYYY-MM-DDTHH:MM:SS,
+     * сумма в копейках (в QR бывает и компактная дата, и рубли).
+     */
     async function fetchReceipt({ t, s, fn, i, fp }) {
+      // Дата: 20261130T1941 -> 2026-11-30T19:41:00 (или ISO оставляем как есть)
+      let date = t;
+      const m = String(t).match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?$/);
+      if (m) date = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}`;
+
+      // Сумма: 130.00 -> 13000 копеек (если уже целое число — оставляем)
+      let sum = s;
+      if (String(s).includes('.')) {
+        sum = String(Math.round(parseFloat(s) * 100));
+      }
+
+      // Шаг 1: регистрация тикета (сумму передаём как в QR)
       const regUrl = `https://check.nalog.ru/?t=${t}&s=${s}&fn=${fn}&i=${i}&fp=${fp}&n=1`;
       const regResp = await fetch(PROXY_URL + '&url=' + encodeURIComponent(regUrl));
       const reg = await regResp.json();
       if (reg.code !== 1) throw new Error('ФНС не подтвердил чек (код ' + reg.code + ')');
 
+      // Шаг 2: полный JSON чека (дата и сумма — в нормализованном виде)
       const ticketUrl =
         `https://check.nalog.ru/v1/inns/*/kkts/*/fss/${fn}` +
-        `/tickets/${i}?fiscalSign=${fp}&date=${encodeURIComponent(t)}&sum=${s}`;
+        `/tickets/${i}?fiscalSign=${fp}&date=${encodeURIComponent(date)}&sum=${sum}`;
       const ticketResp = await fetch(PROXY_URL + '&url=' + encodeURIComponent(ticketUrl));
       const doc = await ticketResp.json();
       if (!doc.receipt || !doc.receipt.items) throw new Error('Пустой ответ ФНС');
