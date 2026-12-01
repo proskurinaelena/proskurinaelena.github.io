@@ -43,6 +43,10 @@
     // ============================================================
     // === ВПИШИТЕ СЮДА СВОИ ДВА ЗНАЧЕНИЯ ===
     //
+
+
+
+    
     // 1. Адрес вашего воркера
     // 2. Секретный ключ — ТОЧНО ТАКОЙ ЖЕ, как в коде воркера
     //
@@ -69,8 +73,19 @@
       setStatus('Запрашиваю доступ к камере…');
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' }
+          video: {
+            facingMode: 'environment',
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
+          }
         });
+
+        // Просим камеру постоянно держать фокус — без этого близкий QR размыт
+        const track = mediaStream.getVideoTracks()[0];
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        if (caps.focusMode && caps.focusMode.includes('continuous')) {
+          track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+        }
       } catch {
         return setStatus('Нет доступа к камере. Разрешите доступ в настройках браузера.');
       }
@@ -102,7 +117,7 @@
 
         const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
         const code = jsQR(img.data, img.width, img.height, {
-          inversionAttempts: 'dontInvert'
+          inversionAttempts: 'attemptBoth' // пробуем читать и обычные, и инвертированные коды
         });
 
         if (code && code.data.startsWith('http')) {
