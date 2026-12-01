@@ -2,10 +2,12 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
+  <!-- Страница не должна попасть в поисковики -->
+  <meta name="robots" content="noindex">
   <!-- Обязательно для корректного отображения на телефоне -->
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Парсер чеков</title>
-  <!-- Декодер QR-кодов. Лучше скачать файл в репозиторий и подключить локально -->
+  <!-- Библиотека декодирования QR. Файл jsQR.min.js лежит рядом в репозитории -->
   <script src="jsQR.min.js"></script>
   <style>
     body { font-family: sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
@@ -22,13 +24,13 @@
   </style>
 </head>
 <body>
-  <h1>📷 Парсер чеков</h1>
+  <h1>Парсер чеков</h1>
   <video id="video" playsinline muted></video>
   <canvas id="canvas" hidden></canvas>
   <p><button id="startBtn">Навести камеру на QR чека</button></p>
 
   <div id="actions">
-    <button id="csvBtn">⬇️ Скачать CSV</button>
+    <button id="csvBtn">Скачать CSV</button>
     <button id="againBtn">Ещё чек</button>
   </div>
 
@@ -38,8 +40,15 @@
   <script>
     'use strict';
 
-    /** Адрес вашего прокси (Cloudflare Worker / Yandex Cloud Function). */
-    const PROXY_URL = 'https://chek-proxy.proskurelena.workers.dev/';
+    // ============================================================
+    // === ВПИШИТЕ СЮДА СВОИ ДВА ЗНАЧЕНИЯ ===
+    //
+    // 1. Адрес вашего воркера
+    // 2. Секретный ключ — ТОЧНО ТАКОЙ ЖЕ, как в коде воркера
+    //
+    // ВАЖНО: после адреса воркера стоит  ?key=  — не удаляйте его!
+    // ============================================================
+    const PROXY_URL = 'https://chek-proxy.proskurelena.workers.dev/?key=R4$tY8!nB2@wE6#cM1p9&Lx3!Vd7@Ks5#Gq2';
 
     /** Элементы интерфейса */
     const video   = document.getElementById('video');
@@ -73,7 +82,7 @@
 
     /**
      * Кадр сканирования: копирует кадр видео на canvas и ищет QR через jsQR.
-     * Рекурсия через requestAnimationFrame для плавной работы.
+     * Повторяется через requestAnimationFrame для плавной работы.
      */
     function scanFrame() {
       if (!mediaStream) return; // камера остановлена
@@ -116,7 +125,7 @@
         return setStatus('QR не содержит ссылку: ' + text);
       }
       if (!/(^|\.)nalog\.ru$/.test(url.hostname)) {
-        return setStatus('Не чек ФНС: ' + url.hostname);
+        return setStatus('Это не QR-код чека ФНС: ' + url.hostname);
       }
 
       const p = url.searchParams;
@@ -144,14 +153,15 @@
     }
 
     /**
-     * Двухступенчатый запрос к API ФНС через прокси.
+     * Двухступенчатый запрос к API ФНС через прокси-воркер.
      * Шаг 1: регистрация тикета. Шаг 2: получение JSON чека по id тикета.
-     * @returns {Promise<{items: Array, raw: object}>}
+     * ВАЖНО: параметр добавляется через &url=, потому что в PROXY_URL
+     * уже есть ?key=...
      */
     async function fetchReceipt({ t, s, fn, i, fp }) {
       // Шаг 1: по параметрам из QR получаем id тикета (приходит в data.html)
       const regUrl = `https://check.nalog.ru/?t=${t}&s=${s}&fn=${fn}&i=${i}&fp=${fp}&n=1`;
-      const regResp = await fetch(PROXY_URL + '?url=' + encodeURIComponent(regUrl));
+      const regResp = await fetch(PROXY_URL + '&url=' + encodeURIComponent(regUrl));
       const reg = await regResp.json();
       if (reg.code !== 1) throw new Error('ФНС не подтвердил чек (код ' + reg.code + ')');
 
@@ -159,7 +169,7 @@
       const ticketUrl =
         `https://check.nalog.ru/v1/inns/*/kkts/*/fss/${fn}` +
         `/tickets/${i}?fiscalSign=${fp}&date=${encodeURIComponent(t)}&sum=${s}`;
-      const ticketResp = await fetch(PROXY_URL + '?url=' + encodeURIComponent(ticketUrl));
+      const ticketResp = await fetch(PROXY_URL + '&url=' + encodeURIComponent(ticketUrl));
       const doc = await ticketResp.json();
       if (!doc.receipt || !doc.receipt.items) throw new Error('Пустой ответ ФНС');
 
@@ -204,7 +214,7 @@
     async function downloadCsv() {
       if (!currentReceipt) return;
       const csv = buildCsv(currentReceipt);
-      const date = (currentReceipt.dateTime || new Date().toISOString()).slice(0, 10);
+      const date = (currentReceipt.raw.dateTime || new Date().toISOString()).slice(0, 10);
       const filename = `chek_${date}.csv`;
 
       const file = new File([csv], filename, { type: 'text/csv;charset=utf-8' });
@@ -215,7 +225,7 @@
         catch (e) { if (e.name === 'AbortError') return; /* пользователь отменил */ }
       }
 
-      // Fallback: обычное скачивание в «Загрузки»
+      // Запасной вариант: обычное скачивание в «Загрузки»
       const a = document.createElement('a');
       a.href = URL.createObjectURL(file);
       a.download = filename;
@@ -228,13 +238,13 @@
       const key = 'receipts';
       const hist = JSON.parse(localStorage.getItem(key) || '[]');
       hist.push({ date: new Date().toISOString(), items: receipt.items });
-      localStorage.setItem(key, JSON.stringify(hist.slice(-100))); // храним последние 100
+      localStorage.setItem(key, JSON.stringify(hist.slice(-100))); // последние 100 чеков
     }
 
     /** Вывод статуса на экран. */
     function setStatus(msg) { statusEl.textContent = msg; }
 
-    // --- Привязка событий ---
+    // --- Привязка событий кнопок ---
     document.getElementById('startBtn').onclick = startCamera;
     document.getElementById('csvBtn').onclick = downloadCsv;
     document.getElementById('againBtn').onclick = () => {
