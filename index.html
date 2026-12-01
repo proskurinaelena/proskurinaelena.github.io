@@ -2,17 +2,15 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
-  <!-- Страница не должна попасть в поисковики -->
   <meta name="robots" content="noindex">
-  <!-- Обязательно для корректного отображения на телефоне -->
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Парсер чеков</title>
-  <!-- Библиотека декодирования QR. Файл jsQR.min.js лежит рядом в репозитории -->
-  <script src="jsQR.min.js"></script>
+  <!-- Библиотека сканирования: умеет работать со встроенным распознавателем Android -->
+  <script src="html5-qrcode.min.js"></script>
   <style>
     body { font-family: sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
     h1 { font-size: 1.2rem; }
-    video { width: 100%; border-radius: 8px; background: #000; }
+    #reader { width: 100%; border-radius: 8px; overflow: hidden; background: #000; }
     button { padding: 12px 20px; font-size: 1rem; border: 0; border-radius: 8px; cursor: pointer; }
     #startBtn { background: #2f81f7; color: #fff; }
     #actions { display: none; gap: 8px; margin-top: 12px; }
@@ -25,8 +23,8 @@
 </head>
 <body>
   <h1>Парсер чеков</h1>
-  <video id="video" playsinline muted></video>
-  <canvas id="canvas" hidden></canvas>
+  <!-- Сюда библиотека сама вставит видео с камеры -->
+  <div id="reader"></div>
   <p><button id="startBtn">Навести камеру на QR чека</button></p>
 
   <div id="actions">
@@ -42,104 +40,63 @@
 
     // ============================================================
     // === ВПИШИТЕ СЮДА СВОИ ДВА ЗНАЧЕНИЯ ===
-    //
-
-
-
-    
-    // 1. Адрес вашего воркера
+    // 1. Адрес вашего воркера (заканчивается на .workers.dev)
     // 2. Секретный ключ — ТОЧНО ТАКОЙ ЖЕ, как в коде воркера
-    //
     // ВАЖНО: после адреса воркера стоит  ?key=  — не удаляйте его!
     // ============================================================
     const PROXY_URL = 'https://chek-proxy.proskurelena.workers.dev/?key=R4$tY8!nB2@wE6#cM1p9&Lx3!Vd7@Ks5#Gq2';
 
-    /** Элементы интерфейса */
-    const video   = document.getElementById('video');
-    const canvas  = document.getElementById('canvas');
     const statusEl = document.getElementById('status');
     const actionsEl = document.getElementById('actions');
     const receiptEl = document.getElementById('receipt');
 
+    /** Объект сканера библиотеки html5-qrcode */
+    let scanner = null;
     /** Текущие данные чека (для повторного скачивания) */
     let currentReceipt = null;
-    let mediaStream = null;
 
     /**
-     * Запускает камеру и цикл сканирования QR.
-     * facingMode 'environment' — задняя камера.
+     * Проверка: библиотека сканирования загрузилась?
+     * Без неё кнопка просто не сработала бы — покажем понятную ошибку.
+     */
+    if (typeof Html5Qrcode === 'undefined') {
+      setStatus('ОШИБКА: не загрузился файл html5-qrcode.min.js. Проверьте, что он лежит в репозитории рядом с index.html и назван точно так.');
+      throw new Error('Html5Qrcode not loaded');
+    }
+
+    /**
+     * Запускает камеру через библиотеку html5-qrcode.
+     * Библиотека сама: показывает видео, держит фокус,
+     * на современных Android использует встроенный распознаватель штрихкодов.
      */
     async function startCamera() {
       setStatus('Запрашиваю доступ к камере…');
       try {
-        mediaStream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: 'environment',
-            width: { ideal: 1920 },
-            height: { ideal: 1080 }
-          }
-        });
-
-        // Просим камеру постоянно держать фокус — без этого близкий QR размыт
-        const track = mediaStream.getVideoTracks()[0];
-        const caps = track.getCapabilities ? track.getCapabilities() : {};
-        if (caps.focusMode && caps.focusMode.includes('continuous')) {
-          track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
-        }
-      } catch {
-        return setStatus('Нет доступа к камере. Разрешите доступ в настройках браузера.');
+        scanner = new Html5Qrcode('reader');
+        await scanner.start(
+          { facingMode: 'environment' },              // задняя камера
+          { fps: 10, qrbox: { width: 250, height: 250 } }, // 10 кадров/сек, рамка поиска 250px
+          onScanSuccess,                               // вызовется, когда QR найден
+          () => {}                                     // ошибки распознавания кадра — игнорируем, это нормально
+        );
+        setStatus('Наведите камеру на QR-код. Держите 15–20 см, телефон ровно и неподвижно.');
+      } catch (e) {
+        setStatus('Не удалось включить камеру: ' + e.message);
       }
-      video.srcObject = mediaStream;
-      await video.play();
-      setStatus('Наведите камеру на QR-код на чеке…');
-      scanFrame();
-            // Индикатор: каждую секунду показываем, что сканирование идёт
-      let sec = 0;
-      const heartbeat = setInterval(() => {
-        if (!mediaStream) { clearInterval(heartbeat); return; }
-        sec++;
-        setStatus('Сканирую… ' + sec + ' сек.');
-      }, 1000);
     }
 
     /**
-     * Кадр сканирования: копирует кадр видео на canvas и ищет QR через jsQR.
-     * Повторяется через requestAnimationFrame для плавной работы.
+     * Вызывается библиотекой, когда QR-код успешно прочитан.
+     * @param {string} decodedText — текст из QR (URL вида check.nalog.ru?...)
      */
-    function scanFrame() {
-      if (!mediaStream) return; // камера остановлена
-
-      if (video.readyState === video.HAVE_ENOUGH_DATA) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        ctx.drawImage(video, 0, 0);
-
-        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const code = jsQR(img.data, img.width, img.height, {
-          inversionAttempts: 'attemptBoth' // пробуем читать и обычные, и инвертированные коды
-        });
-
-        if (code && code.data.startsWith('http')) {
-          stopCamera();
-          return handleQr(code.data);
-        }
-      }
-      requestAnimationFrame(scanFrame);
-    }
-
-    /** Останавливает камеру и освобождает ресурсы. */
-    function stopCamera() {
-      if (mediaStream) {
-        mediaStream.getTracks().forEach(t => t.stop());
-        mediaStream = null;
-      }
-      video.srcObject = null;
+    async function onScanSuccess(decodedText) {
+      try { await scanner.stop(); } catch (e) { /* уже остановлена */ }
+      handleQr(decodedText);
     }
 
     /**
-     * Обрабатывает содержимое QR-кода.
-     * @param {string} text — текст из QR (URL вида check.nalog.ru?...)
+     * Обрабатывает содержимое QR-кода: валидирует, достаёт параметры,
+     * запрашивает чек через прокси, показывает таблицу.
      */
     async function handleQr(text) {
       let url;
@@ -152,7 +109,7 @@
 
       const p = url.searchParams;
       const params = {
-        t:  p.get('t'),   // дата и время чека (ISO)
+        t:  p.get('t'),   // дата и время чека
         s:  p.get('s'),   // сумма в копейках
         fn: p.get('fn'),  // номер фискального накопителя
         i:  p.get('i'),   // номер фискального документа
@@ -176,12 +133,10 @@
 
     /**
      * Двухступенчатый запрос к API ФНС через прокси-воркер.
-     * Шаг 1: регистрация тикета. Шаг 2: получение JSON чека по id тикета.
-     * ВАЖНО: параметр добавляется через &url=, потому что в PROXY_URL
-     * уже есть ?key=...
+     * ВАЖНО: параметр добавляется через &url=, т.к. в PROXY_URL уже есть ?key=...
      */
     async function fetchReceipt({ t, s, fn, i, fp }) {
-      // Шаг 1: по параметрам из QR получаем id тикета (приходит в data.html)
+      // Шаг 1: по параметрам из QR получаем id тикета
       const regUrl = `https://check.nalog.ru/?t=${t}&s=${s}&fn=${fn}&i=${i}&fp=${fp}&n=1`;
       const regResp = await fetch(PROXY_URL + '&url=' + encodeURIComponent(regUrl));
       const reg = await regResp.json();
@@ -198,10 +153,7 @@
       return { items: doc.receipt.items, raw: doc.receipt };
     }
 
-    /**
-     * Рендерит позиции чека в таблицу.
-     * Цены в API приходят в копейках — делим на 100.
-     */
+    /** Рендерит позиции чека в таблицу. Цены в копейках — делим на 100. */
     function renderReceipt(receipt) {
       const rub = k => (k / 100).toFixed(2).replace('.', ',');
       receiptEl.innerHTML =
@@ -212,15 +164,15 @@
         ).join('') + '</table>';
     }
 
-    /** Простое экранирование HTML для безопасного вывода названий товаров. */
+    /** Экранирование HTML для безопасного вывода названий товаров. */
     function escapeHtml(s) {
       return String(s).replace(/[&<>"]/g, c =>
         ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     }
 
     /**
-     * Формирует CSV в формате Excel: разделитель «;», BOM для корректной
-     * кириллицы, кавычки вокруг полей.
+     * Формирует CSV для Excel: разделитель «;», BOM для кириллицы,
+     * кавычки вокруг полей.
      */
     function buildCsv(receipt) {
       const rub = k => (k / 100).toFixed(2);
@@ -232,7 +184,7 @@
       return '﻿' + lines.join('\r\n');
     }
 
-    /** Скачивает CSV файлом на телефон, либо делится через нативное меню. */
+    /** Скачивает CSV, либо открывает системное меню «Поделиться». */
     async function downloadCsv() {
       if (!currentReceipt) return;
       const csv = buildCsv(currentReceipt);
@@ -241,13 +193,11 @@
 
       const file = new File([csv], filename, { type: 'text/csv;charset=utf-8' });
 
-      // Web Share API: на телефоне откроется системное меню «Поделиться»
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         try { await navigator.share({ files: [file], title: filename }); return; }
-        catch (e) { if (e.name === 'AbortError') return; /* пользователь отменил */ }
+        catch (e) { if (e.name === 'AbortError') return; }
       }
 
-      // Запасной вариант: обычное скачивание в «Загрузки»
       const a = document.createElement('a');
       a.href = URL.createObjectURL(file);
       a.download = filename;
@@ -255,12 +205,11 @@
       URL.revokeObjectURL(a.href);
     }
 
-    /** Сохраняет чек в историю (localStorage), чтобы не потерять. */
+    /** Сохраняет чек в историю (localStorage). */
     function saveToHistory(receipt) {
-      const key = 'receipts';
-      const hist = JSON.parse(localStorage.getItem(key) || '[]');
+      const hist = JSON.parse(localStorage.getItem('receipts') || '[]');
       hist.push({ date: new Date().toISOString(), items: receipt.items });
-      localStorage.setItem(key, JSON.stringify(hist.slice(-100))); // последние 100 чеков
+      localStorage.setItem('receipts', JSON.stringify(hist.slice(-100)));
     }
 
     /** Вывод статуса на экран. */
