@@ -257,8 +257,16 @@
 
         const items = parseReceiptText(data.text);
         if (items.length === 0) {
-          throw new Error('позиции не найдены (прочитано строк: ' +
-            data.text.split('\n').filter(l => l.trim()).length + ')');
+          // Диагностика: показываем, что реально прочитал OCR
+          receiptEl.innerHTML =
+            '<details style="margin-top:12px">' +
+            '<summary style="cursor:pointer;color:#9aa">Показать, что прочиталось (' +
+            data.text.split('\n').filter(l => l.trim()).length + ' строк)</summary>' +
+            '<pre style="white-space:pre-wrap;font-size:.75rem;color:#777;background:#1a1a1a;padding:8px;border-radius:6px">' +
+            escapeHtml(data.text.slice(0, 2500)) +
+            '</pre></details>';
+          setStatus('Позиции не найдены.\nНажмите «Показать, что прочиталось» ниже и пришлите мне скриншот — я точно подправлю распознавание.');
+          return;
         }
 
         // Пытаемся вытащить дату из текста чека (30.11.26 -> 2026-11-30)
@@ -291,7 +299,7 @@
       // Служебные строки, которые не являются товарами
       const JUNK = /итог|сумма|ндс|кассир|онлайн|кассовый чек|место расч|фн\s|фд|фп|инн|ккт|адрес|приход|расход|оплат|сдача|внесен|покупк|спасибо|клиент/i;
       // «цена * количество»: звёздочка на чеках часто читается как ® ° « % и т.п.
-      const PRICEQTY = /(\d{1,6}[.,]\d{1,2})\s*[*x×®@#°«»"'%]\s*(\d{1,4}(?:[.,]\d{1,3})?)/g;
+      const PRICEQTY = /(\d{1,6}[.,]\d{1,2})\s*[*x×хХ®@#°«»"'%\-–—]\s*(\d{1,4}(?:[.,]\d{1,3})?)/g;
       const SUM_AFTER = /[=]?\s*(\d{1,7}[.,]\d{2})/;
       const items = [];
       let pendingName = null;
