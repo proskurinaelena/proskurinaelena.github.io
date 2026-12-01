@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Парсер чеков</title>
   <script src="html5-qrcode.min.js"></script>
+  <script src="tesseract.min.js"></script>
   <style>
     body { font-family: sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
     h1 { font-size: 1.2rem; }
@@ -42,12 +43,7 @@
   <script>
     'use strict';
 
-    // ============================================================
-    // === ВПИШИТЕ СВОИ ДВА ЗНАЧЕНИЯ ===
-    // 1. Адрес вашего воркера (заканчивается на .workers.dev)
-    // 2. Секретный ключ — ТОЧНО ТАКОЙ ЖЕ, как в коде воркера
-    // ВАЖНО: после адреса воркера стоит  ?key=  — не удаляйте его!
-    // ============================================================
+    // === ПРОВЕРЬТЕ: имя воркера должно совпадать с вашим (в Cloudflare) ===
     const PROXY_URL = 'https://chek-proxy.proskurelena.workers.dev/?key=chek-2026-k7qm4xzp';
 
     const statusEl = document.getElementById('status');
@@ -55,13 +51,16 @@
     const receiptEl = document.getElementById('receipt');
     const photoInput = document.getElementById('photoInput');
 
-    let scanner = null;
-    let currentReceipt = null;
+    let scanner = null;          // живое сканирование камерой
+    let ocrWorker = null;        // модуль распознавания текста (создаётся один раз)
+    let currentReceipt = null;   // текущий чек: { items, raw, source: 'fns'|'photo' }
 
     if (typeof Html5Qrcode === 'undefined') {
       setStatus('ОШИБКА: не загрузился файл html5-qrcode.min.js.');
       throw new Error('Html5Qrcode not loaded');
     }
+
+    // ===================== РЕЖИМЫ СЪЁМКИ =====================
 
     /** Режим 1: живое сканирование камерой. */
     async function startCamera() {
@@ -81,19 +80,28 @@
       }
     }
 
-    /** Режим 2: фото штатной камерой, распознавание с готового кадра. */
+    /**
+     * Режим 2: фото штатной камерой.
+     * Сначала ищем на фото QR (это точный путь через ФНС),
+     * если QR не найден или ФНС недоступна — распознаём текст с фото.
+     */
     async function onPhotoChosen(event) {
       const file = event.target.files[0];
       event.target.value = '';
       if (!file) return;
 
-      setStatus('Распознаю QR на фото…');
+      setStatus('Ищу QR на фото…');
+      let qrText = null;
       try {
         const photoScanner = new Html5Qrcode('reader');
-        const text = await photoScanner.scanFile(file, false);
-        handleQr(text);
-      } catch (e) {
-        setStatus('QR на фото не распознан.\nСделайте фото заново: телефон строго над чеком, QR крупно, дождитесь чёткого фокуса.');
+        qrText = await photoScanner.scanFile(file, false);
+      } catch (e) { /* QR на фото не нашёлся — это штатная ситуация */ }
+
+      if (qrText) {
+        handleQr(qrText, file); // QR есть — идём через ФНС, фото пригодится как запасной путь
+      } else {
+        setStatus('QR на фото не найден — распознаю позиции с фото…');
+        ocrFallback(file, 'QR не найден');
       }
     }
 
@@ -105,22 +113,40 @@
       }
     }
 
+    /** QR прочитан живой камерой. */
     async function onScanSuccess(decodedText) {
       await stopScanning();
-      handleQr(decodedText);
+      handleQr(decodedText, null);
+    }
+
+    // ===================== ОСНОВНОЙ ПОТОК =====================
+
+    /**
+     * Переводит код ошибки ФНС в понятное сообщение.
+     */
+    function fnsMessage(code) {
+      if (code === 0) return 'Нет связи с сервером ФНС (таймаут).';
+      if (code === 404) return 'ФНС не нашла такой чек (он ещё не загрузился или старше ~3 лет).';
+      if (code >= 500) return 'Сервис ФНС сейчас НЕ работает (ошибка ' + code + '). Это проблема налоговой — подождите 1–2 часа.';
+      return 'ФНС ответила ошибкой ' + code + '.';
+    }
+
+    /** Ошибка с прикреплённым кодом ФНС, чтобы понять, когда уместен OCR-запасной путь. */
+    function fnsError(code) {
+      const e = new Error(fnsMessage(code));
+      e.fnsCode = code;
+      return e;
     }
 
     /**
-     * Обрабатывает содержимое QR-кода и запрашивает чек.
-     * ВАЖНО: некоторые кассы (например, АТОЛ) печатают QR без адреса сайта —
-     * просто «t=...&s=...». Тогда подставляем адрес налоговой сами.
+     * Обрабатывает QR и запрашивает чек у ФНС.
+     * @param {string} rawText — текст из QR
+     * @param {File|null} photoFile — фото чека (если есть, используем как запасной путь)
      */
-    async function handleQr(rawText) {
+    async function handleQr(rawText, photoFile) {
       let text = String(rawText).trim();
-
-      // Если в QR нет адреса (начинается с t=), добавляем адрес налоговой
       if (!/^https?:\/\//i.test(text)) {
-        text = 'https://check.nalog.ru/?' + text;
+        text = 'https://check.nalog.ru/?' + text; // QR без адреса сайта
       }
 
       let url;
@@ -137,28 +163,32 @@
         return setStatus('В QR не хватает параметров чека');
       }
 
-      setStatus('QR распознан. Запрашиваю чек…');
+      setStatus('QR распознан. Запрашиваю чек у ФНС…');
       try {
-        currentReceipt = await fetchReceipt(params);
-        renderReceipt(currentReceipt);
-        actionsEl.style.display = 'flex';
-        setStatus('Чек получен: ' + currentReceipt.items.length + ' позиций.');
-        saveToHistory(currentReceipt);
+        const receipt = await fetchReceipt(params);
+        showReceipt(receipt, 'Чек получен из ФНС: ' + receipt.items.length + ' позиций.');
       } catch (e) {
-        setStatus('Ошибка получения чека: ' + e.message + '\nЧек появляется в ФНС с задержкой ~ минуты.');
+        // ФНС недоступна или чек не нашла — и есть фото: распознаём с фото
+        if (photoFile && e.fnsCode !== undefined) {
+          setStatus(e.message + '\nПереключаюсь на распознавание фото…');
+          return ocrFallback(photoFile, e.message);
+        }
+        setStatus(e.message);
       }
     }
 
-    /**
-     * Двухступенчатый запрос к API ФНС через прокси-воркер.
-     * Приводит форматы к требованиям API: дата YYYY-MM-DDTHH:MM:SS,
-     * сумма в копейках (в QR бывает и компактная дата, и рубли).
-     */
+    /** Показывает чек (общий для обоих путей). */
+    function showReceipt(receipt, message) {
+      currentReceipt = receipt;
+      renderReceipt(receipt);
+      actionsEl.style.display = 'flex';
+      setStatus(message);
+      saveToHistory(receipt);
+    }
 
-        /**
-     * Запрос к воркеру с понятной ошибкой:
-     * если воркер ответил отказом, показываем его объяснение, а не "Failed to fetch".
-     */
+    // ===================== ПУТЬ 1: API ФНС =====================
+
+    /** Запрос к воркеру с читаемой ошибкой. */
     async function askWorker(nalogUrl) {
       const resp = await fetch(PROXY_URL + '&url=' + encodeURIComponent(nalogUrl));
       if (!resp.ok) {
@@ -167,35 +197,136 @@
       }
       return resp.json();
     }
-    
+
+    /** Двухступенчатый запрос к API ФНС с разбором всех вариантов ответа. */
     async function fetchReceipt({ t, s, fn, i, fp }) {
-      // Дата: 20261130T1941 -> 2026-11-30T19:41:00 (или ISO оставляем как есть)
+      // Нормализация: API требует ISO-дату и сумму в копейках
       let date = t;
       const m = String(t).match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?$/);
       if (m) date = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}`;
-
-      // Сумма: 130.00 -> 13000 копеек (если уже целое число — оставляем)
       let sum = s;
-      if (String(s).includes('.')) {
-        sum = String(Math.round(parseFloat(s) * 100));
-      }
+      if (String(s).includes('.')) sum = String(Math.round(parseFloat(s) * 100));
 
-      // Шаг 1: регистрация тикета (сумму передаём как в QR)
       const regUrl = `https://check.nalog.ru/?t=${t}&s=${s}&fn=${fn}&i=${i}&fp=${fp}&n=1`;
       const reg = await askWorker(regUrl);
-      if (reg.code !== 1) throw new Error('ФНС не подтвердил чек (код ' + reg.code + ')');
+      if (reg.fnsError !== undefined) throw fnsError(reg.fnsError);
+      if (reg.code !== 1) throw fnsError(404);
 
-      // Шаг 2: полный JSON чека (дата и сумма — в нормализованном виде)
       const ticketUrl =
         `https://check.nalog.ru/v1/inns/*/kkts/*/fss/${fn}` +
         `/tickets/${i}?fiscalSign=${fp}&date=${encodeURIComponent(date)}&sum=${sum}`;
       const doc = await askWorker(ticketUrl);
-      if (!doc.receipt || !doc.receipt.items) throw new Error('Пустой ответ ФНС');
-
-      return { items: doc.receipt.items, raw: doc.receipt };
+      if (doc.fnsError !== undefined) throw fnsError(doc.fnsError);
+      if (!doc.receipt || !doc.receipt.items || doc.receipt.items.length === 0) {
+        throw fnsError(404);
+      }
+      return { items: doc.receipt.items, raw: doc.receipt, source: 'fns' };
     }
 
-    /** Рендерит позиции чека в таблицу. */
+    // ===================== ПУТЬ 2: РАСПОЗНАВАНИЕ ФОТО =====================
+
+    /**
+     * Возвращает (или при первом вызове создаёт) модуль распознавания текста.
+     * Создание долгое (загрузка русского словаря) — поэтому только один раз.
+     */
+    async function getOcrWorker() {
+      if (ocrWorker) return ocrWorker;
+      setStatus('Подготавливаю распознавание текста (первый раз — 1–2 минуты)…');
+      ocrWorker = await Tesseract.createWorker('rus', undefined, {
+        logger: m => {
+          if (m.status === 'recognizing text') {
+            setStatus('Читаю текст чека… ' + Math.round(m.progress * 100) + '%');
+          }
+        }
+      });
+      return ocrWorker;
+    }
+
+    /**
+     * Запасной путь: распознаёт позиции чека с готового фото.
+     * @param {File} file — фото чека
+     * @param {string} reason — зачем мы здесь (для сообщения)
+     */
+    async function ocrFallback(file, reason) {
+      try {
+        const worker = await getOcrWorker();
+        setStatus('Читаю текст чека…');
+        const { data } = await worker.recognize(file);
+
+        const items = parseReceiptText(data.text);
+        if (items.length === 0) throw new Error('позиции не найдены');
+
+        // Пытаемся вытащить дату из текста чека (30.11.26 -> 2026-11-30)
+        let dateTime = null;
+        const dm = data.text.match(/(\d{2})[./](\d{2})[./](\d{2,4})/);
+        if (dm) {
+          const y = dm[3].length === 2 ? '20' + dm[3] : dm[3];
+          dateTime = `${y}-${dm[2]}-${dm[1]}`;
+        }
+
+        const receipt = { items, raw: { dateTime }, source: 'photo' };
+        showReceipt(
+          receipt,
+          '⚠ Чек распознан С ФОТО (' + reason + '): ' + items.length + ' позиций.\n' +
+          'Названия читались с картинки — перед скачиванием проверьте, что они читаемые.'
+        );
+      } catch (e) {
+        setStatus('Распознать чек с фото не получилось: ' + e.message + '\n' +
+          'Сделайте фото заново: телефон строго над чеком, яркий свет, дождитесь чёткого фокуса, QR/строки крупно.');
+      }
+    }
+
+    /**
+     * Разбирает текст, полученный OCR, на позиции чека.
+     * Работает по типовым кассовым строкам вида:
+     *   «Крем для рук активатор молодости Grass MyMuse 80мл.  130.00*1  =130.00»
+     * или когда касса печатает название отдельной строкой, а ниже «130.00*1».
+     */
+    function parseReceiptText(text) {
+      // Служебные строки, которые не являются товарами
+      const JUNK = /итог|сумма|ндс|кассир|онлайн|кассовый чек|место расч|фн\s|фд|фп|инн|ккт|^рн|^зн|адрес|приход|расход|оплат|сдача|внесен|покупк|спасибо|клиент/i;
+      const items = [];
+      let pendingName = null; // последняя похожая на название строка
+
+      for (const raw of text.split('\n')) {
+        const line = raw.replace(/\s+/g, ' ').trim();
+        if (line.length < 3) { pendingName = null; continue; }
+
+        // Стратегия А: «Название 130.00*1» или «Название 130.00*1 =130.00»
+        let m = line.match(/^(.*?)\s(\d+(?:[.,]\d{1,2}))\s*[*x×]\s*(\d+(?:[.,]\d{1,2})?)(?:\s*=*\s*\d+(?:[.,]\d{1,2})?)?$/i);
+        if (m && /[A-Za-zА-Яа-я]/.test(m[1]) && !JUNK.test(m[1])) {
+          items.push(makeItem(m[1], m[2], m[3]));
+          pendingName = null;
+          continue;
+        }
+
+        // Стратегия Б: отдельная строка «130.00*1» — название берём из предыдущей
+        m = line.match(/^(\d+(?:[.,]\d{1,2}))\s*[*x×]\s*(\d+(?:[.,]\d{1,2})?)$/);
+        if (m && pendingName && !JUNK.test(line)) {
+          items.push(makeItem(pendingName, m[1], m[2]));
+          pendingName = null;
+          continue;
+        }
+
+        // Строки только из суммы («=130.00», «130.00») пропускаем
+        if (/^=?\s*\d+(?:[.,]\d{1,2})$/.test(line)) { continue; }
+        if (JUNK.test(line)) { pendingName = null; continue; }
+
+        // Всё остальное с буквами — кандидат в название товара
+        if (/[A-Za-zА-Яа-я]/.test(line)) pendingName = line;
+      }
+      return items;
+    }
+
+    /** Собирает объект позиции: цена в копейках, количество — числом. */
+    function makeItem(name, priceStr, qtyStr) {
+      const price = Math.round(parseFloat(String(priceStr).replace(/\s/g, '').replace(',', '.')) * 100);
+      const quantity = parseFloat(String(qtyStr).replace(',', '.'));
+      return { name: name.trim(), price, quantity, sum: Math.round(price * quantity) };
+    }
+
+    // ===================== ОТОБРАЖЕНИЕ И СОХРАНЕНИЕ =====================
+
     function renderReceipt(receipt) {
       const rub = k => (k / 100).toFixed(2).replace('.', ',');
       receiptEl.innerHTML =
@@ -243,7 +374,7 @@
 
     function saveToHistory(receipt) {
       const hist = JSON.parse(localStorage.getItem('receipts') || '[]');
-      hist.push({ date: new Date().toISOString(), items: receipt.items });
+      hist.push({ date: new Date().toISOString(), items: receipt.items, source: receipt.source });
       localStorage.setItem('receipts', JSON.stringify(hist.slice(-100)));
     }
 
